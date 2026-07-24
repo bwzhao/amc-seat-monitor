@@ -6,6 +6,31 @@ const BASE = 'https://www.amctheatres.com';
 
 let browser = null;
 
+// Optional outbound proxy. AMC gates datacenter IPs (e.g. Railway) behind a
+// Queue-it "Global Safety Net" bot wall, so from those hosts the seat map never
+// loads. Point PROXY_SERVER (or HTTPS_PROXY/HTTP_PROXY) at a residential proxy
+// to appear as a normal visitor. Accepts host:port or user:pass@host:port.
+function parseProxy() {
+  const raw =
+    process.env.PROXY_SERVER ||
+    process.env.HTTPS_PROXY ||
+    process.env.HTTP_PROXY ||
+    '';
+  if (!raw) return null;
+  try {
+    const u = new URL(raw.includes('://') ? raw : `http://${raw}`);
+    return {
+      server: `${u.protocol}//${u.host}`,
+      username: u.username ? decodeURIComponent(u.username) : '',
+      password: u.password ? decodeURIComponent(u.password) : '',
+    };
+  } catch {
+    return { server: raw, username: '', password: '' };
+  }
+}
+
+const proxyConfig = parseProxy();
+
 async function getBrowser() {
   if (!browser || !browser.connected) {
     const opts = {
@@ -16,6 +41,10 @@ async function getBrowser() {
     if (process.env.PUPPETEER_EXECUTABLE_PATH) {
       opts.executablePath = process.env.PUPPETEER_EXECUTABLE_PATH;
     }
+    if (proxyConfig) {
+      opts.args.push(`--proxy-server=${proxyConfig.server}`);
+      console.log('Puppeteer using proxy server:', proxyConfig.server);
+    }
     browser = await puppeteer.launch(opts);
   }
   return browser;
@@ -25,6 +54,12 @@ async function withPage(fn) {
   const b = await getBrowser();
   const page = await b.newPage();
   try {
+    if (proxyConfig && proxyConfig.username) {
+      await page.authenticate({
+        username: proxyConfig.username,
+        password: proxyConfig.password,
+      });
+    }
     await page.setUserAgent(
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
     );
@@ -191,14 +226,34 @@ async function getSeatLayout(theatreId, showtimeId) {
       timeout: 60000,
     }).catch((e) => console.log('Seat page nav:', e.message));
 
+    // AMC bounces requests through a Queue-it "Global Safety Net" bot gate
+    // (queue.amctheatres.com, then back with a ?queueittoken=...). A real
+    // browser completes the token/cookie handshake and returns to the seat
+    // page; datacenter IPs (Railway) tend to get stranded on the gate. If we
+    // landed on the gate, give it a moment and re-request the seat URL once now
+    // that the queue cookie is set.
+    if (/queue\.amctheatres\.com|[?&]queueittoken=/.test(page.url())) {
+      console.warn(
+        'AMC bot gate hit (Queue-it Global Safety Net):',
+        page.url().slice(0, 120)
+      );
+      await new Promise((r) => setTimeout(r, 4000));
+      await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 })
+        .catch((e) => console.log('Seat page retry nav:', e.message));
+    }
+
     // Wait for the seat labels to render (React hydration)
     try {
       await page.waitForSelector('label input', { timeout: 20000 });
       console.log('Seat labels found');
     } catch {
-      // Check if we're being blocked
+      // Check why nothing rendered
       const pageState = await page.evaluate(() => {
         const text = document.body.innerText;
+        if (/queue|waiting room|you are now in line|safety net/i.test(text) ||
+            location.hostname.includes('queue.'))
+          return 'GATED: AMC bot gate / waiting room — this IP is being throttled. ' +
+            'Set PROXY_SERVER to a residential proxy. url=' + location.href.slice(0, 120);
         if (text.includes('rate limited') || text.includes('been blocked'))
           return 'BLOCKED: ' + text.substring(0, 200);
         if (text.includes('off script') || text.includes('Error'))
@@ -213,45 +268,57 @@ async function getSeatLayout(theatreId, showtimeId) {
       const labels = document.querySelectorAll('label[class*="mx-1"]');
       const seats = [];
 
-      labels.forEach((label, idx) => {
-        const isAvailable =
-          label.className.includes('cursor-pointer') &&
-          !label.className.includes('cursor-not-allowed');
+      labels.forEach((label) => {
+        const input = label.querySelector('input');
+        // AMC now puts the descriptive aria-label on the <input> (e.g.
+        // "Occupied AMC Club Rocker A22", "Wheelchair Space B5"). Keep the
+        // <label>'s own aria-label as a fallback for older markup.
+        const aria = (
+          (input && input.getAttribute('aria-label')) ||
+          label.getAttribute('aria-label') ||
+          ''
+        ).trim();
+        const ariaLower = aria.toLowerCase();
 
-        // Try aria-label first: "AMC Club Rocker A22"
-        const ariaLabel = label.getAttribute('aria-label') || '';
-        let row, seatNum, type = 'Standard';
+        // Seat id ("A22") is the trailing token of the aria-label; fall back to
+        // the input's name/id when there's no aria-label.
+        let seatId = '';
+        const idMatch = aria.match(/([A-Z]{1,2})(\d+)\s*$/);
+        if (idMatch) seatId = idMatch[0].trim();
+        else seatId = (input ? input.name || input.id || '' : '').trim();
+        const parsed = seatId.match(/^([A-Z]{1,2})(\d+)$/);
+        if (!parsed) return; // spacer / not a real seat
+        const row = parsed[1];
+        const column = parseInt(parsed[2], 10);
 
-        const ariaMatch = ariaLabel.match(/^(.+?)\s+([A-Z]{1,2})(\d+)$/);
-        if (ariaMatch) {
-          type = ariaMatch[1];
-          row = ariaMatch[2];
-          seatNum = parseInt(ariaMatch[3], 10);
-        } else {
-          // Fallback: use input name which has the seat name like "A20"
-          const input = label.querySelector('input');
-          const inputName = input ? (input.name || input.id || '') : '';
-          const inputMatch = inputName.match(/^([A-Z]{1,2})(\d+)$/);
-          if (!inputMatch) return;
-          row = inputMatch[1];
-          seatNum = parseInt(inputMatch[2], 10);
+        // Availability: a seat is taken when AMC prefixes the aria-label with
+        // "Occupied" and/or renders it with cursor-not-allowed. (Available
+        // seats are gold #DFC66B + cursor-pointer; taken ones are grey #4D4337
+        // + cursor-not-allowed.) Treat a seat as available unless it is
+        // explicitly marked taken, so a change to any single signal can't
+        // silently zero out the whole map.
+        const occupied =
+          /^occupied\b/.test(ariaLower) ||
+          label.className.includes('cursor-not-allowed');
+        const available = !occupied;
 
-          // Detect accessible seats by SVG complexity:
-          // Regular seat = 2 paths, Companion = 3 paths, Wheelchair = 4 paths
-          const svg = label.querySelector('svg');
-          const pathCount = svg ? svg.querySelectorAll('path').length : 0;
-          if (pathCount >= 4) type = 'Wheelchair';
-          else if (pathCount === 3) type = 'Companion';
+        // Seat type: read it from the aria-label text, which is authoritative
+        // across auditoriums (unlike SVG path counts, which vary by seat icon).
+        // Only fall back to counting SVG paths when there's no aria-label at all.
+        let type = 'Standard';
+        if (ariaLower.includes('companion')) type = 'Companion';
+        else if (ariaLower.includes('wheelchair')) type = 'Wheelchair';
+        else if (!aria) {
+          const paths = label.querySelectorAll('svg path').length;
+          if (paths >= 4) type = 'Wheelchair';
+          else if (paths === 3) type = 'Companion';
         }
-
-        if (type.includes('Wheelchair')) type = 'Wheelchair';
-        else if (type.includes('Companion')) type = 'Companion';
 
         seats.push({
           row,
-          column: seatNum,
-          seatName: `${row}${seatNum}`,
-          available: isAvailable,
+          column,
+          seatName: `${row}${column}`,
+          available,
           shouldDisplay: true,
           type,
         });
@@ -259,6 +326,10 @@ async function getSeatLayout(theatreId, showtimeId) {
 
       return seats;
     });
+
+    console.log(
+      `Parsed ${data.length} seats, ${data.filter((s) => s.available).length} available`
+    );
 
     return { seats: data, auditorium: null };
   });
