@@ -104,7 +104,12 @@
   }
 
   function renderCard(s) {
-    const time = s.displayTime ? new Date(s.displayTime).toLocaleTimeString('en-US', {hour:'numeric',minute:'2-digit'}) : s.dateTime;
+    // Prefer a parsed clock time; never render the string "Invalid Date" —
+    // fall back to whatever raw text we have if the datetime won't parse.
+    const parsedDt = s.displayTime ? new Date(s.displayTime) : null;
+    const time = (parsedDt && !isNaN(parsedDt.getTime()))
+      ? parsedDt.toLocaleTimeString('en-US', {hour:'numeric',minute:'2-digit'})
+      : (s.displayTime || s.dateTime || 'Time TBD');
     const stId = s.performanceNumber || s.id;
     const amcId = s.url ? s.url.split('/').pop() : s.id;
     return `
