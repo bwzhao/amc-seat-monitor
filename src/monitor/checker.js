@@ -23,6 +23,17 @@ async function checkMonitor(monitor) {
       amcShowtimeId
     );
 
+    // Zero seats parsed means the seat map never rendered (network error,
+    // rate-limit/block, or markup change) — NOT a sold-out show. Treat it as a
+    // failed check so we don't overwrite a good snapshot with a misleading 0.
+    if (!layout.seats || layout.seats.length === 0) {
+      store.updateLastChecked(monitor.id);
+      console.warn(
+        `Monitor #${monitor.id}: seat map did not load (0 seats parsed) — skipping, not recording as sold out`
+      );
+      return;
+    }
+
     const result = analyzeAndScore(layout.seats, {
       centerBias: monitor.center_bias,
       skipFrontRows: monitor.min_row || 0,
@@ -35,7 +46,7 @@ async function checkMonitor(monitor) {
       result.totalAvailable
     );
 
-    // No seats at all → skip
+    // No available seats → genuinely sold out, skip
     if (result.totalAvailable === 0) {
       console.log(`Monitor #${monitor.id}: sold out`);
       return;
