@@ -144,35 +144,42 @@ async function getMovies(theatreSlug) {
 async function getShowtimes(theatreSlug, movieSlug, date) {
   return withPage(async (page) => {
     const path = theatreSlug.includes('/') ? theatreSlug : `new-york-city/${theatreSlug}`;
-    await page.goto(`${BASE}/movie-theatres/${path}/showtimes`, {
-      waitUntil: 'domcontentloaded',
-      timeout: 30000,
-    });
+    // AMC's showtimes page picks the day from a ?date=YYYY-MM-DD query param
+    // (the date control is a <select>, so clicking a "tab" never worked).
+    const baseDate = /^\d{4}-\d{2}-\d{2}$/.test(date || '')
+      ? date
+      : new Date().toISOString().slice(0, 10);
+    await page.goto(
+      `${BASE}/movie-theatres/${path}/showtimes?date=${baseDate}`,
+      { waitUntil: 'domcontentloaded', timeout: 30000 }
+    );
     await new Promise((r) => setTimeout(r, 5000));
 
-    // If a specific date is requested, click the date tab
-    if (date) {
-      await page.evaluate((dateStr) => {
-        const btns = document.querySelectorAll('button, a');
-        for (const b of btns) {
-          if (b.textContent.includes(dateStr)) {
-            b.click();
-            break;
-          }
-        }
-      }, date);
-      await new Promise((r) => setTimeout(r, 3000));
-    }
-
-    return page.evaluate((targetMovie) => {
+    return page.evaluate(({ targetMovie, baseDate }) => {
       const movieMap = {};
+
+      // Parse a bare "4:05pm" out of anchor text that may carry trailing noise
+      // like "4:05pm 20% OFF, Almost Full", and return "HH:MM" in 24h form.
+      const parseTime = (text) => {
+        const m = text.match(/(\d{1,2}):(\d{2})\s*([ap]m)/i);
+        if (!m) return null;
+        let h = parseInt(m[1], 10) % 12;
+        if (/pm/i.test(m[3])) h += 12;
+        return `${String(h).padStart(2, '0')}:${m[2]}`;
+      };
 
       // Walk each showtime link and find its parent movie
       document.querySelectorAll('a[href*="/showtimes/"]').forEach((a) => {
-        const time = a.textContent.trim();
+        const rawText = a.textContent.trim();
         const href = a.getAttribute('href') || '';
         const id = href.split('/').pop();
-        if (!/\d{1,2}:\d{2}/.test(time)) return;
+        const hhmm = parseTime(rawText);
+        if (!hhmm) return;
+
+        // Build a parseable local datetime (no TZ suffix, like the AMC API's
+        // showDateTimeLocal), e.g. "2026-07-25T16:05:00". Both the showtimes
+        // list and the monitor's stored datetime rely on this being valid.
+        const localDateTime = `${baseDate}T${hhmm}:00`;
 
         // Walk up the DOM to find the containing movie section
         let el = a;
@@ -199,8 +206,8 @@ async function getShowtimes(theatreSlug, movieSlug, date) {
         movieMap[key].push({
           id,
           performanceNumber: id,
-          dateTime: '',
-          displayTime: time,
+          dateTime: localDateTime,
+          displayTime: localDateTime,
           format: '',
           attributes: [],
           url: href,
@@ -212,7 +219,7 @@ async function getShowtimes(theatreSlug, movieSlug, date) {
 
       // Flatten all movies' showtimes
       return Object.values(movieMap).flat();
-    }, movieSlug || '');
+    }, { targetMovie: movieSlug || '', baseDate });
   });
 }
 
