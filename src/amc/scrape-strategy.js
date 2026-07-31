@@ -168,6 +168,57 @@ async function getShowtimes(theatreSlug, movieSlug, date) {
         return `${String(h).padStart(2, '0')}:${m[2]}`;
       };
 
+      // AMC groups showtimes by premium format: an <li> holding a heading
+      // ("IMAX 70MM : EXTRAORDINARY AWAITS"), a <ul> of attribute badges, and a
+      // separate <ul> of the times. Find that group <li> — the nearest ancestor
+      // <li> having some descendant <ul> that actually holds showtime links.
+      // (Note: el.querySelector('ul a') would match at every level, because a
+      // selector with an ancestor combinator is matched against the whole
+      // document and only then filtered to descendants.)
+      const groupText = (a) => {
+        let el = a.parentElement;
+        while (el) {
+          if (
+            el.tagName === 'LI' &&
+            [...el.querySelectorAll('ul')].some((ul) =>
+              ul.querySelector('a[href*="/showtimes/"]')
+            )
+          ) {
+            return (el.innerText || el.textContent || '').replace(/\s+/g, ' ');
+          }
+          el = el.parentElement;
+        }
+        return '';
+      };
+
+      // Attribute labels AMC prints on the group, mirroring the API's names so
+      // both data sources look the same to the UI.
+      const KNOWN_ATTRS = [
+        'IMAX 70MM', 'IMAX with Laser at AMC', 'IMAX at AMC', '70mm',
+        'Dolby Cinema at AMC', 'PRIME at AMC', 'RealD 3D', 'Laser at AMC',
+        'XL at AMC', 'AMC Artisan Films', 'AMC Club Rockers',
+        'Reserved Seating', 'Open Caption', 'Closed Caption',
+      ];
+
+      // Same precedence as the API strategy so format strings match in both modes
+      const deriveFormat = (t) => {
+        const isIMAX = /imax/i.test(t);
+        const is70mm = /70\s*mm/i.test(t);
+        const isDolby = /dolby/i.test(t);
+        const isPRIME = /prime at amc/i.test(t);
+        const isLaser = /laser at amc/i.test(t);
+        const is3D = /reald 3d/i.test(t);
+        let f = '';
+        if (isIMAX && is70mm) f = 'IMAX 70mm';
+        else if (isIMAX) f = 'IMAX';
+        else if (isDolby) f = 'Dolby Cinema';
+        else if (isPRIME) f = 'PRIME';
+        else if (is70mm) f = '70mm';
+        else if (isLaser) f = 'Laser';
+        if (is3D && !/3D/i.test(f)) f = f ? f + ' 3D' : 'RealD 3D';
+        return f;
+      };
+
       // Walk each showtime link and find its parent movie
       document.querySelectorAll('a[href*="/showtimes/"]').forEach((a) => {
         const rawText = a.textContent.trim();
@@ -180,6 +231,13 @@ async function getShowtimes(theatreSlug, movieSlug, date) {
         // showDateTimeLocal), e.g. "2026-07-25T16:05:00". Both the showtimes
         // list and the monitor's stored datetime rely on this being valid.
         const localDateTime = `${baseDate}T${hhmm}:00`;
+
+        // Premium format for this showtime, read off its format group
+        const gText = groupText(a);
+        const format = deriveFormat(gText);
+        const attributes = KNOWN_ATTRS.filter((label) =>
+          new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(gText)
+        );
 
         // Walk up the DOM to find the containing movie section
         let el = a;
@@ -198,18 +256,31 @@ async function getShowtimes(theatreSlug, movieSlug, date) {
         }
         if (!movieTitle) return;
 
-        // Filter by movie if specified
-        if (targetMovie && movieId !== targetMovie && !movieTitle.toLowerCase().includes(targetMovie.toLowerCase())) return;
+        // Filter by movie if specified. Callers may pass an AMC numeric movie id
+        // ("76238"), a slug ("the-odyssey-76238"), or a title fragment, but the
+        // page only exposes the slug — accept any of those forms.
+        if (targetMovie) {
+          const t = targetMovie.toLowerCase();
+          const slug = (movieId || '').toLowerCase();
+          const slugId = (slug.match(/-(\d+)$/) || [])[1] || '';
+          const title = movieTitle.toLowerCase();
+          const titleMatch =
+            title.includes(t) || title.includes(t.replace(/-\d+$/, '').replace(/-/g, ' '));
+          if (slug !== t && slugId !== t && !titleMatch) return;
+        }
 
         const key = movieId || movieTitle;
         if (!movieMap[key]) movieMap[key] = [];
+        // Some layouts render each showtime twice (e.g. mobile + desktop
+        // variants), so skip a showtime id we've already recorded.
+        if (movieMap[key].some((s) => s.id === id)) return;
         movieMap[key].push({
           id,
           performanceNumber: id,
           dateTime: localDateTime,
           displayTime: localDateTime,
-          format: '',
-          attributes: [],
+          format,
+          attributes,
           url: href,
           isSoldOut: a.classList.contains('sold-out') || a.closest('.sold-out') !== null,
           movieTitle,

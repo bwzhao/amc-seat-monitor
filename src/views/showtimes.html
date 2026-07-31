@@ -1,22 +1,33 @@
 <div class="space-y-4">
   <div class="flex items-center gap-3">
     <a href="javascript:history.back()" class="text-gray-400 hover:text-white">&larr;</a>
-    <h1 class="text-xl font-bold" id="page-title">Showtimes</h1>
+    <div>
+      <h1 class="text-xl font-bold" id="page-title">Showtimes</h1>
+      <div class="text-xs text-gray-400" id="page-subtitle"></div>
+    </div>
   </div>
 
   <div class="flex gap-2 overflow-x-auto pb-2" id="date-tabs"></div>
 
   <div class="flex gap-2 flex-wrap items-center" id="format-filters"></div>
 
-  <div class="flex items-center gap-3 bg-gray-800 rounded-lg px-4 py-2">
-    <label class="text-sm text-gray-300">Skip front rows:</label>
-    <select id="skip-rows" class="bg-gray-700 text-white text-sm rounded px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-red-500">
-      <option value="0">None</option>
-      <option value="2">2 rows</option>
-      <option value="3" selected>3 rows</option>
-      <option value="4">4 rows</option>
-      <option value="5">5 rows</option>
-    </select>
+  <div class="bg-gray-800 rounded-lg px-4 py-2 space-y-2">
+    <div class="flex items-center gap-3">
+      <label class="text-sm text-gray-300">Skip front rows:</label>
+      <select id="skip-rows" class="bg-gray-700 text-white text-sm rounded px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-red-500">
+        <option value="0">None</option>
+        <option value="2">2 rows</option>
+        <option value="3" selected>3 rows</option>
+        <option value="4">4 rows</option>
+        <option value="5">5 rows</option>
+      </select>
+    </div>
+    <label class="flex items-center gap-2 cursor-pointer">
+      <input type="checkbox" id="only-open" checked
+        class="w-4 h-4 rounded bg-gray-700 border-gray-600 text-red-500 focus:ring-red-500">
+      <span class="text-sm text-gray-300">Only showtimes with open seats</span>
+    </label>
+    <div class="text-xs text-gray-500" id="hidden-note"></div>
   </div>
 
   <div id="showtime-list" class="space-y-3">
@@ -46,22 +57,39 @@
 <script>
 (async () => {
   const params = new URLSearchParams(location.search);
-  const theatreId = params.get('theatreId');
-  const theatreSlug = params.get('theatreSlug');
-  const theatreName = params.get('theatreName') || '';
-  const movieId = params.get('movieId');
-  const movieSlug = params.get('movieSlug');
-  const movieTitle = params.get('movieTitle') || '';
 
-  document.getElementById('page-title').textContent = movieTitle ? decodeURIComponent(movieTitle) : 'Showtimes';
+  // Server-provided defaults (see config.js / DEFAULT_* env vars) so the app can
+  // land on one theatre + movie + format with no query params. Query params win.
+  const DEFAULTS = {
+    theatreId: '{{defaultTheatreId}}',
+    theatreSlug: '{{defaultTheatreSlug}}',
+    theatreName: '{{defaultTheatreName}}',
+    movieId: '{{defaultMovieId}}',
+    movieSlug: '{{defaultMovieSlug}}',
+    movieTitle: '{{defaultMovieTitle}}',
+    formatFilter: '{{defaultFormatFilter}}',
+  };
+  const theatreId = params.get('theatreId') || DEFAULTS.theatreId;
+  const theatreSlug = params.get('theatreSlug') || DEFAULTS.theatreSlug;
+  const theatreName = params.get('theatreName') || DEFAULTS.theatreName;
+  const movieId = params.get('movieId') || DEFAULTS.movieId;
+  const movieSlug = params.get('movieSlug') || DEFAULTS.movieSlug;
+  const movieTitle = params.get('movieTitle') || DEFAULTS.movieTitle;
 
-  // Date tabs
+  const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+  document.getElementById('page-title').textContent = movieTitle ? safeDecode(movieTitle) : 'Showtimes';
+  document.getElementById('page-subtitle').textContent = theatreName ? safeDecode(theatreName) : '';
+
+  // Date tabs. Build these from the LOCAL date — toISOString() is UTC, which
+  // rolls over to tomorrow during the evening in US timezones and made the
+  // "Today" tab request the wrong day.
   const dateTabs = document.getElementById('date-tabs');
+  const localISO = (d) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const dates = [];
   for (let i = 0; i < 7; i++) {
-    const d = new Date();
-    d.setDate(d.getDate() + i);
-    dates.push(d.toISOString().slice(0, 10));
+    const now = new Date();
+    dates.push(localISO(new Date(now.getFullYear(), now.getMonth(), now.getDate() + i)));
   }
   const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   dateTabs.innerHTML = dates.map((d, i) => {
@@ -72,8 +100,15 @@
 
   let fetchGeneration = 0;
   let allShowtimes = [];     // Full list for current date
-  let activeFilter = 'all';  // 'all' or a format string
+  // 'all' | 'imax70' | 'premium' | an exact format string. Starts from the
+  // configured default so the app opens already filtered; ?format= overrides.
+  let activeFilter = params.get('format') || DEFAULTS.formatFilter || 'all';
   let skipFrontRows = 3;     // Default: skip first 3 rows
+  let onlyOpenSeats = true;  // Hide showtimes with no bookable seats
+  // stId -> { totalAvailable, score, top5 } | { error }. Seat counts here already
+  // EXCLUDE wheelchair/companion seats (see EXCLUDE_TYPES in seat-analyzer.js),
+  // so "open seats" always means regular bookable seats.
+  const seatInfo = new Map();
 
   function scoreColor(score) {
     if (score >= 80) return '#48bb78';
@@ -112,9 +147,16 @@
       : (s.displayTime || s.dateTime || 'Time TBD');
     const stId = s.performanceNumber || s.id;
     const amcId = s.url ? s.url.split('/').pop() : s.id;
+    const spinner = '<div class="flex items-center gap-2 mt-2 text-xs text-gray-500"><svg class="animate-spin h-4 w-4" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" opacity="0.3"></circle><path d="M12 2a10 10 0 0 1 10 10" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path></svg> Loading seats...</div>';
+    // Reuse an already-fetched seat result so re-filtering doesn't re-scrape
+    const cached = seatInfo.get(String(stId));
+    const scoreHTML = s.isSoldOut
+      ? renderScoreHTML({ score: 0, label: 'Sold Out', top5: [], totalAvailable: 0 })
+      : (cached ? renderScoreHTML(cached) : spinner);
     return `
       <div class="showtime-card bg-gray-800 rounded-xl p-4 border border-gray-700 hover:border-gray-600 transition"
            data-format="${esc(s.format || '')}" data-st="${esc(stId)}" data-amc="${esc(amcId)}"
+           data-soldout="${s.isSoldOut ? '1' : '0'}"
            id="st-${stId}">
         <div class="flex items-center justify-between">
           <div>
@@ -123,30 +165,91 @@
           </div>
           ${s.isSoldOut ? '<span class="text-red-400 text-sm">Sold Out</span>' : '<span class="text-green-400 text-sm">Available</span>'}
         </div>
-        <div id="score-${stId}" class="score-area">
-          ${s.isSoldOut
-            ? renderScoreHTML({ score: 0, label: 'Sold Out', top5: [], totalAvailable: 0 })
-            : '<div class="flex items-center gap-2 mt-2 text-xs text-gray-500"><svg class="animate-spin h-4 w-4" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" opacity="0.3"></circle><path d="M12 2a10 10 0 0 1 10 10" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path></svg> Loading seats...</div>'
-          }
-        </div>
+        <div id="score-${stId}" class="score-area">${scoreHTML}</div>
         <a href="/monitor/new?theatreId=${theatreId}&theatreSlug=${theatreSlug}&theatreName=${encodeURIComponent(theatreName)}&movieId=${movieId}&movieSlug=${movieSlug}&movieTitle=${encodeURIComponent(movieTitle)}&showtimeId=${stId}&showtimeDisplay=${encodeURIComponent(time + (s.format?' - '+s.format:''))}&showtimeDatetime=${encodeURIComponent(s.dateTime||'')}&showtimeUrl=${encodeURIComponent(s.url||'')}"
            class="block mt-3 text-center text-xs text-red-400 hover:text-red-300 transition">Monitor this showtime &rarr;</a>
       </div>`;
   }
 
+  // Record a seat result and re-apply the "open seats only" filter
+  function setSeatInfo(stId, data) {
+    seatInfo.set(String(stId), data);
+    applySeatVisibility();
+  }
+
+  // Hide showtimes we KNOW have no bookable seats (sold out, or a seat count of
+  // zero — wheelchair/companion seats are already excluded from that count).
+  // Showtimes still loading, or whose seat map couldn't be read (blocked / rate
+  // limited), stay visible: we can't confirm they're empty, and hiding unknowns
+  // would silently drop everything whenever AMC throttles us.
+  function applySeatVisibility() {
+    const cards = [...document.querySelectorAll('.showtime-card')];
+    let hidden = 0;
+    for (const card of cards) {
+      const info = seatInfo.get(card.dataset.st);
+      const soldOut = card.dataset.soldout === '1';
+      const knownEmpty = soldOut || !!(info && !info.error && info.totalAvailable === 0);
+      const hide = onlyOpenSeats && knownEmpty;
+      card.style.display = hide ? 'none' : '';
+      if (hide) hidden++;
+    }
+    document.getElementById('hidden-note').textContent =
+      hidden ? `${hidden} showtime${hidden === 1 ? '' : 's'} hidden (no open seats)` : '';
+
+    // Don't leave a blank list if everything was hidden
+    const list = document.getElementById('showtime-list');
+    let msg = document.getElementById('none-open');
+    if (cards.length && hidden === cards.length) {
+      if (!msg) {
+        msg = document.createElement('p');
+        msg.id = 'none-open';
+        msg.className = 'text-center py-8 text-gray-400';
+        list.appendChild(msg);
+      }
+      msg.textContent = 'No showtimes with open seats for this date.';
+    } else if (msg) {
+      msg.remove();
+    }
+  }
+
+  // All the format text AMC gives us for a showtime: the derived format string
+  // plus the raw attribute list (e.g. ["70mm", "IMAX at AMC", "IMAX 70MM"]).
+  function formatText(s) {
+    const attrs = Array.isArray(s.attributes) ? s.attributes : [];
+    return [s.format || '', ...attrs].join(' ').toLowerCase();
+  }
+
+  // True IMAX 70mm only: must be BOTH IMAX and 70mm. AMC also runs plain 70mm
+  // (Artisan Films) and IMAX-with-Laser, and neither of those counts here.
+  function isImax70mm(s) {
+    const t = formatText(s);
+    return /imax/.test(t) && /70\s*mm/.test(t);
+  }
+
   function buildFormatFilters(showtimes) {
     const formats = new Set();
     showtimes.forEach(s => { if (s.format) formats.add(s.format); });
+    const has70 = showtimes.some(isImax70mm);
     const filtersEl = document.getElementById('format-filters');
-    if (formats.size <= 1) { filtersEl.innerHTML = ''; return; }
+    // Nothing worth filtering and nothing active to clear → hide the bar
+    if (formats.size <= 1 && !has70 && activeFilter === 'all') {
+      filtersEl.innerHTML = '';
+      return;
+    }
 
-    const sorted = [...formats].sort();
+    const chip = (value, label) =>
+      `<button class="format-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-600 ${activeFilter === value ? 'active' : 'bg-gray-800 text-gray-300'}" data-filter="${esc(value)}">${esc(label)}</button>`;
+
+    // The dedicated IMAX 70mm chip supersedes an identical generic format chip
+    const sorted = [...formats]
+      .filter(f => !(has70 && /imax/i.test(f) && /70\s*mm/i.test(f)))
+      .sort();
+
     filtersEl.innerHTML =
-      `<button class="format-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-600 ${activeFilter === 'all' ? 'active' : 'bg-gray-800 text-gray-300'}" data-filter="all">All</button>` +
-      sorted.map(f =>
-        `<button class="format-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-600 ${activeFilter === f ? 'active' : 'bg-gray-800 text-gray-300'}" data-filter="${esc(f)}">${esc(f)}</button>`
-      ).join('') +
-      `<button class="format-btn px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-600 ${activeFilter === 'premium' ? 'active' : 'bg-gray-800 text-gray-300'}" data-filter="premium">Premium Only</button>`;
+      chip('all', 'All') +
+      (has70 ? chip('imax70', 'IMAX 70mm') : '') +
+      sorted.map(f => chip(f, f)).join('') +
+      chip('premium', 'Premium Only');
   }
 
   function isPremium(format) {
@@ -155,22 +258,25 @@
     return f.includes('imax') || f.includes('dolby') || f.includes('70mm') || f.includes('prime');
   }
 
+  // Single source of truth for the active filter — used for both the rendered
+  // cards and the seat-score fetching, so they can never disagree.
+  function getFiltered() {
+    if (activeFilter === 'all') return allShowtimes;
+    if (activeFilter === 'imax70') return allShowtimes.filter(isImax70mm);
+    if (activeFilter === 'premium') return allShowtimes.filter(s => isPremium(s.format));
+    return allShowtimes.filter(s => s.format === activeFilter);
+  }
+
   function applyFilter() {
     const list = document.getElementById('showtime-list');
-    let filtered;
-    if (activeFilter === 'all') {
-      filtered = allShowtimes;
-    } else if (activeFilter === 'premium') {
-      filtered = allShowtimes.filter(s => isPremium(s.format));
-    } else {
-      filtered = allShowtimes.filter(s => s.format === activeFilter);
-    }
+    const filtered = getFiltered();
 
     if (filtered.length === 0) {
       list.innerHTML = '<p class="text-center py-8 text-gray-400">No showtimes match this filter.</p>';
       return;
     }
     list.innerHTML = filtered.map(s => renderCard(s)).join('');
+    applySeatVisibility();
 
     // Update filter button styles
     document.querySelectorAll('.format-btn').forEach(btn => {
@@ -184,7 +290,6 @@
     const gen = ++fetchGeneration;
     const list = document.getElementById('showtime-list');
     list.innerHTML = '<div class="text-center py-8 text-gray-400">Loading...</div>';
-    activeFilter = 'all'; // Reset filter on date change
     document.getElementById('format-filters').innerHTML = '';
 
     // Update active date tab
@@ -196,8 +301,16 @@
     });
 
     try {
-      const key = theatreId || theatreSlug;
-      allShowtimes = await fetchApi(`/api/showtimes?theatre=${encodeURIComponent(key)}&movie=${encodeURIComponent(movieId||movieSlug||'')}&date=${date}`);
+      // Send both forms: the API needs the numeric theatre id, the scraper needs
+      // the URL slug. The server picks whichever fits the active mode.
+      const q = new URLSearchParams({
+        theatre: theatreId || theatreSlug || '',
+        theatreSlug: theatreSlug || '',
+        movie: movieId || movieSlug || '',
+        movieSlug: movieSlug || '',
+        date,
+      });
+      allShowtimes = await fetchApi(`/api/showtimes?${q}`);
       if (allShowtimes.length === 0) {
         list.innerHTML = '<p class="text-center py-8 text-gray-400">No showtimes for this date.</p>';
         return;
@@ -207,14 +320,16 @@
       return;
     }
 
+    // Keep the chosen filter when changing dates (handy for hunting IMAX 70mm
+    // across days), but drop back to All if this date has nothing matching.
+    if (activeFilter !== 'all' && getFiltered().length === 0) activeFilter = 'all';
+
     // Build format filter chips and render cards
     buildFormatFilters(allShowtimes);
     applyFilter();
 
     // Sequentially fetch seat scores for visible showtimes
-    const visible = activeFilter === 'all' ? allShowtimes
-      : activeFilter === 'premium' ? allShowtimes.filter(s => isPremium(s.format))
-      : allShowtimes.filter(s => s.format === activeFilter);
+    const visible = getFiltered();
 
     for (const s of visible) {
       if (gen !== fetchGeneration) return;
@@ -224,6 +339,7 @@
       const amcId = s.url ? s.url.split('/').pop() : s.id;
       const scoreEl = document.getElementById('score-' + stId);
       if (!scoreEl) continue;
+      if (seatInfo.has(String(stId))) continue; // already known — don't re-scrape
 
       try {
         const data = await fetchApi(
@@ -231,9 +347,11 @@
         );
         if (gen !== fetchGeneration) return;
         scoreEl.innerHTML = renderScoreHTML(data);
+        setSeatInfo(stId, data);
       } catch (err) {
         if (gen !== fetchGeneration) return;
         scoreEl.innerHTML = renderScoreHTML({ error: err.message });
+        setSeatInfo(stId, { error: err.message });
       }
     }
   }
@@ -242,6 +360,12 @@
   dateTabs.addEventListener('click', e => {
     const btn = e.target.closest('.date-tab');
     if (btn) loadShowtimes(btn.dataset.date);
+  });
+
+  // Event: "only showtimes with open seats" toggle
+  document.getElementById('only-open').addEventListener('change', (e) => {
+    onlyOpenSeats = e.target.checked;
+    applySeatVisibility();
   });
 
   // Event: format filter click
@@ -254,9 +378,7 @@
     fetchGeneration++;
     const gen = fetchGeneration;
     (async () => {
-      const visible = activeFilter === 'all' ? allShowtimes
-        : activeFilter === 'premium' ? allShowtimes.filter(s => isPremium(s.format))
-        : allShowtimes.filter(s => s.format === activeFilter);
+      const visible = getFiltered();
       for (const s of visible) {
         if (gen !== fetchGeneration) return;
         if (s.isSoldOut) continue;
@@ -270,9 +392,11 @@
           );
           if (gen !== fetchGeneration) return;
           scoreEl.innerHTML = renderScoreHTML(data);
+          setSeatInfo(stId, data);
         } catch (err) {
           if (gen !== fetchGeneration) return;
           scoreEl.innerHTML = renderScoreHTML({ error: err.message });
+          setSeatInfo(stId, { error: err.message });
         }
       }
     })();
@@ -281,14 +405,14 @@
   // Event: skip front rows change — re-render cards and refetch scores
   document.getElementById('skip-rows').addEventListener('change', (e) => {
     skipFrontRows = parseInt(e.target.value) || 0;
+    // Seat counts depend on skipFrontRows, so cached results are now stale
+    seatInfo.clear();
     applyFilter();
     // Refetch all scores with new skipFrontRows
     fetchGeneration++;
     const gen = fetchGeneration;
     (async () => {
-      const visible = activeFilter === 'all' ? allShowtimes
-        : activeFilter === 'premium' ? allShowtimes.filter(s => isPremium(s.format))
-        : allShowtimes.filter(s => s.format === activeFilter);
+      const visible = getFiltered();
       for (const s of visible) {
         if (gen !== fetchGeneration) return;
         if (s.isSoldOut) continue;
@@ -303,9 +427,11 @@
           );
           if (gen !== fetchGeneration) return;
           scoreEl.innerHTML = renderScoreHTML(data);
+          setSeatInfo(stId, data);
         } catch (err) {
           if (gen !== fetchGeneration) return;
           scoreEl.innerHTML = renderScoreHTML({ error: err.message });
+          setSeatInfo(stId, { error: err.message });
         }
       }
     })();
